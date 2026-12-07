@@ -1,0 +1,13 @@
+build/
+dist/
+*.dll
+*.exe
+*.o
+*.obj
+*.log
+*.bmp
+*.zip
+*.tar.gz
+.env
+.DS_Store
+Thumbs.db
