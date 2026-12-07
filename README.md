@@ -1,6 +1,6 @@
 # Warhammer: Shadow of the Horned Rat — Modern Windows 10/11 Fix
 
-> **Status:** `v1.0.0` (tested on Windows 11 4K / 240 Hz with the Steam release)
+> **Status:** `v1.0.0` — **Public Beta** (tested on Windows 11 4K / 240 Hz with the Steam release; full campaign playthrough still pending — please open an issue with `EnableLog=1` if you run into any edge cases!)
 
 A lightweight, drop-in 32-bit `dsound.dll` proxy that modernizes **Warhammer: Shadow of the Horned Rat** (1995) for modern Windows 10/11 high-resolution and high-refresh-rate monitors — with **zero modifications** to `WHSHR.exe` or `rtfix.dll` on disk.
 
