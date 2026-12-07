@@ -17,6 +17,7 @@ A lightweight, drop-in 32-bit `dsound.dll` proxy that modernizes **Warhammer: Sh
 | **Borderless Alt-Tab Lock** | Intercepts `WM_ACTIVATE(WA_INACTIVE)`, `WM_STYLECHANGING`, and `SetWindowLongA` so the game never restores a classic title bar / window border or shrinks when you Alt-Tab out. |
 | **Background Audio (Music & Battle SFX)** | Blocks `WM_ACTIVATEAPP(FALSE)` from triggering `MIDI_PauseTune` / battle pause, adds `DSBCAPS_GLOBALFOCUS` to all secondary DirectSound buffers, and downgrades `DSSCL_EXCLUSIVE` to `DSSCL_PRIORITY` so music and battle audio continue seamlessly in the background. |
 | **Clean Startup (Skip Disclaimer)** | Hides the unskippable startup legal disclaimer bitmap during engine initialization and trims its artificial 3-second wait to 1 ms while keeping the full intro video and narrative text intact. |
+| **Optional Player Unit Boost (Off by Default)** | When enabled via `[Cheats] BoostPlayerUnits=1` in `whshr_fix.ini`, boosts all `PLAYER_SCRIPT` regiments on-the-fly (`WS=8, BS=8, S=7, T=9, W=9, A=3, Ld=10`) while preserving `M`, `I`, `s_mount`, and `s_armr` (so unit movement is never broken) — without modifying any `.MRC` files on disk. |
 | **Clean Shutdown** | Avoids loader-lock and re-entrant window teardown crashes when exiting the game. |
 
 ---
@@ -49,6 +50,7 @@ Configuration is **optional** — if `whshr_fix.ini` is not present, all fixes r
 | `[Window]` | `BlockAltTabBorder` | `1` | `1` = prevent `WHSHR.exe` from restoring window borders or shrinking on Alt-Tab. |
 | `[Audio]` | `BackgroundAudio` | `1` | `1` = keep MIDI music and DirectSound SFX playing while Alt-Tabbed out. |
 | `[Startup]` | `SkipDisclaimer` | `1` | `1` = hide the unskippable startup disclaimer bitmap & trim its 3-second wait (intro video and text stay intact). |
+| `[Cheats]` | `BoostPlayerUnits` | `0` | `0` = vanilla balance (default); `1` = boost all `PLAYER_SCRIPT` units in memory when `.MRC` files load (`WS=8, BS=8, S=7, T=9, W=9, A=3, Ld=10`; leaves `M`, `I`, `s_mount`, `s_armr` and disk files untouched). |
 | `[Debug]` | `EnableLog` | `0` | `1` = write `whshr_fix.log` next to `dsound.dll` for troubleshooting. |
 
 Example `whshr_fix.ini`:
@@ -68,6 +70,9 @@ BackgroundAudio=1
 
 [Startup]
 SkipDisclaimer=1
+
+[Cheats]
+BoostPlayerUnits=0
 
 [Debug]
 EnableLog=0

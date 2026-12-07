@@ -18,9 +18,12 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -54,6 +57,7 @@ struct FixConfig {
     bool blockAltTabBorder = true;
     bool backgroundAudio   = true;
     bool skipDisclaimer    = true;
+    bool boostPlayerUnits  = false;
     bool enableLog         = false;
 };
 
@@ -82,6 +86,7 @@ static void LoadConfig() {
     g_cfg.blockAltTabBorder = GetPrivateProfileIntA("Window",  "BlockAltTabBorder", 1, iniPath) != 0;
     g_cfg.backgroundAudio   = GetPrivateProfileIntA("Audio",   "BackgroundAudio",   1, iniPath) != 0;
     g_cfg.skipDisclaimer    = GetPrivateProfileIntA("Startup", "SkipDisclaimer",    1, iniPath) != 0;
+    g_cfg.boostPlayerUnits  = GetPrivateProfileIntA("Cheats",  "BoostPlayerUnits",  0, iniPath) != 0;
     g_cfg.enableLog         = GetPrivateProfileIntA("Debug",   "EnableLog",         0, iniPath) != 0;
     if (!g_cfg.skipDisclaimer) {
         g_pastDisclaimer = true;
@@ -279,6 +284,7 @@ using MoveWindowFn             = BOOL(WINAPI*)(HWND, int, int, int, int, BOOL);
 using ShowWindowFn             = BOOL(WINAPI*)(HWND, int);
 using GetSystemMetricsFn       = int(WINAPI*)(int);
 using GetDeviceCapsFn          = int(WINAPI*)(HDC, int);
+using CreateFileAFn            = HANDLE(WINAPI*)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 
 static ChangeDisplaySettingsAFn g_origCDS             = nullptr;
 static SetWindowPosFn           g_origSetWindowPos    = nullptr;
@@ -289,6 +295,7 @@ static MoveWindowFn             g_origMoveWindow      = nullptr;
 static ShowWindowFn             g_origShowWindow      = nullptr;
 static GetSystemMetricsFn       g_origGetSystemMetrics = nullptr;
 static GetDeviceCapsFn          g_origGetDeviceCaps   = nullptr;
+static CreateFileAFn            g_origCreateFileA     = nullptr;
 
 static int CallOrigGetSystemMetrics(int nIndex) {
     return g_origGetSystemMetrics ? g_origGetSystemMetrics(nIndex) : GetSystemMetrics(nIndex);
@@ -873,6 +880,162 @@ static int WINAPI Hook_GetDeviceCaps(HDC hdc, int index) {
     return g_origGetDeviceCaps ? g_origGetDeviceCaps(hdc, index) : GetDeviceCaps(hdc, index);
 }
 
+// ============================================================================
+// Optional In-Memory Player Unit Boost (.MRC virtual read-only redirect)
+// Boosts PLAYER_SCRIPT units (WS=8, BS=8, S=7, T=9, W=9, A=3, Ld=10) while
+// preserving M, I, s_mount, and s_armr so unit movement is never broken.
+// ============================================================================
+
+static bool ContainsCaseInsensitive(const std::string& hay, const char* needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || hay.size() < nlen) return false;
+    for (size_t i = 0; i + nlen <= hay.size(); ++i) {
+        size_t j = 0;
+        while (j < nlen && std::tolower(static_cast<unsigned char>(hay[i + j])) ==
+                           std::tolower(static_cast<unsigned char>(needle[j]))) {
+            ++j;
+        }
+        if (j == nlen) return true;
+    }
+    return false;
+}
+
+static bool EndsWithMrc(const char* path) {
+    if (!path) return false;
+    size_t len = strlen(path);
+    return len >= 4 && _stricmp(path + len - 4, ".mrc") == 0;
+}
+
+static bool BoostMrcContent(const std::string& input, std::string& output, int* outBoostedLines) {
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (start < input.size()) {
+        size_t nl = input.find('\n', start);
+        if (nl == std::string::npos) {
+            lines.push_back(input.substr(start));
+            break;
+        }
+        lines.push_back(input.substr(start, nl - start + 1));
+        start = nl + 1;
+    }
+
+    int boostedCount = 0;
+    bool inUnit = false;
+    size_t unitStart = 0;
+    bool isPlayerUnit = false;
+
+    auto flushUnit = [&](size_t unitEnd) {
+        if (!isPlayerUnit) return;
+        for (size_t i = unitStart; i <= unitEnd; ++i) {
+            std::string& line = lines[i];
+            if (!ContainsCaseInsensitive(line, "setstats:s_move=")) continue;
+            size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string prefix = line.substr(0, eq + 1);
+            std::string rest   = line.substr(eq + 1);
+            // Strip trailing CR/LF
+            std::string eol;
+            while (!rest.empty() && (rest.back() == '\r' || rest.back() == '\n')) {
+                eol.insert(eol.begin(), rest.back());
+                rest.pop_back();
+            }
+            int vals[9]{};
+            if (sscanf(rest.c_str(), "%d,%d,%d,%d,%d,%d,%d,%d,%d",
+                       &vals[0], &vals[1], &vals[2], &vals[3], &vals[4],
+                       &vals[5], &vals[6], &vals[7], &vals[8]) == 9) {
+                // Keep M (vals[0]) and I (vals[6]) original; boost WS, BS, S, T, W, A, Ld
+                if (vals[1] < 8)  vals[1] = 8;
+                if (vals[2] < 8)  vals[2] = 8;
+                if (vals[3] < 7)  vals[3] = 7;
+                if (vals[4] < 9)  vals[4] = 9;
+                if (vals[5] < 9)  vals[5] = 9;
+                if (vals[7] < 3)  vals[7] = 3;
+                if (vals[8] < 10) vals[8] = 10;
+                char buf[128];
+                snprintf(buf, sizeof(buf), "%d,%d,%d,%d,%d,%d,%d,%d,%d",
+                         vals[0], vals[1], vals[2], vals[3], vals[4],
+                         vals[5], vals[6], vals[7], vals[8]);
+                line = prefix + buf + eol;
+                ++boostedCount;
+            }
+        }
+    };
+
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (ContainsCaseInsensitive(lines[i], "addunit:")) {
+            inUnit = true;
+            unitStart = i;
+            isPlayerUnit = false;
+        } else if (inUnit) {
+            if (ContainsCaseInsensitive(lines[i], "PLAYER_SCRIPT")) {
+                isPlayerUnit = true;
+            }
+            if (ContainsCaseInsensitive(lines[i], "endunit:")) {
+                flushUnit(i);
+                inUnit = false;
+                isPlayerUnit = false;
+            }
+        }
+    }
+
+    if (boostedCount == 0) return false;
+    output.clear();
+    output.reserve(input.size() + 256);
+    for (const auto& l : lines) output += l;
+    if (outBoostedLines) *outBoostedLines = boostedCount;
+    return true;
+}
+
+static HANDLE WINAPI Hook_CreateFileA(LPCSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
+                                      LPSECURITY_ATTRIBUTES lpSecAttr, DWORD dwCreationDisposition,
+                                      DWORD dwFlagsAndAttributes, HANDLE hTemplateFile) {
+    CreateFileAFn fn = g_origCreateFileA ? g_origCreateFileA : CreateFileA;
+    if (g_cfg.boostPlayerUnits && lpFileName && EndsWithMrc(lpFileName) &&
+        (dwDesiredAccess & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA)) == 0 &&
+        (dwDesiredAccess & (GENERIC_READ | FILE_READ_DATA)) != 0 &&
+        !ContainsCaseInsensitive(lpFileName, "whshr_boost_")) {
+        HANDLE hOrig = fn(lpFileName, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hOrig != INVALID_HANDLE_VALUE) {
+            DWORD sz = GetFileSize(hOrig, nullptr);
+            if (sz > 0 && sz < 4 * 1024 * 1024) {
+                std::string raw(sz, '\0');
+                DWORD bytesRead = 0;
+                if (ReadFile(hOrig, &raw[0], sz, &bytesRead, nullptr) && bytesRead > 0) {
+                    raw.resize(bytesRead);
+                    std::string boosted;
+                    int count = 0;
+                    if (BoostMrcContent(raw, boosted, &count)) {
+                        char tempDir[MAX_PATH]{};
+                        if (GetTempPathA(MAX_PATH, tempDir) > 0) {
+                            const char* base = strrchr(lpFileName, '\\');
+                            base = base ? (base + 1) : lpFileName;
+                            char tempFile[MAX_PATH]{};
+                            snprintf(tempFile, sizeof(tempFile), "%swhshr_boost_%s", tempDir, base);
+                            HANDLE hTmp = fn(tempFile, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                             FILE_ATTRIBUTE_TEMPORARY, nullptr);
+                            if (hTmp != INVALID_HANDLE_VALUE) {
+                                DWORD written = 0;
+                                BOOL wok = WriteFile(hTmp, boosted.data(), static_cast<DWORD>(boosted.size()), &written, nullptr);
+                                CloseHandle(hTmp);
+                                if (wok && written == boosted.size()) {
+                                    CloseHandle(hOrig);
+                                    LogMsg("Boosted %d PLAYER_SCRIPT stat lines in '%s'", count, base);
+                                    return fn(tempFile, dwDesiredAccess, dwShareMode, lpSecAttr,
+                                              dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            CloseHandle(hOrig);
+        }
+    }
+    return fn(lpFileName, dwDesiredAccess, dwShareMode, lpSecAttr,
+              dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
+}
+
 static BOOL WINAPI Hook_GetCursorPos(LPPOINT lpPoint) {
     BOOL ok = CallOrigGetCursorPos(lpPoint);
     if (ok && lpPoint && g_gameHwnd && g_presenterHwnd && IsWindowVisible(g_presenterHwnd)) {
@@ -1086,6 +1249,18 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
         bool gdcIat = g_cfg.fixHighDpiFonts ? PatchModuleIAT(hExe, "RTFIX.dll", "GetDeviceCaps",
                                      reinterpret_cast<void*>(&Hook_GetDeviceCaps),
                                      reinterpret_cast<void**>(&g_origGetDeviceCaps)) : false;
+        bool cfIat = false;
+        if (g_cfg.boostPlayerUnits) {
+            cfIat |= PatchModuleIAT(hExe, "KERNEL32.dll", "CreateFileA",
+                                    reinterpret_cast<void*>(&Hook_CreateFileA),
+                                    reinterpret_cast<void**>(&g_origCreateFileA));
+            cfIat |= PatchModuleIAT(GetModuleHandleA("GAMEF.DLL"), "KERNEL32.dll", "CreateFileA",
+                                    reinterpret_cast<void*>(&Hook_CreateFileA),
+                                    reinterpret_cast<void**>(&g_origCreateFileA));
+            cfIat |= PatchModuleIAT(GetModuleHandleA("MINDM.DLL"), "KERNEL32.dll", "CreateFileA",
+                                    reinterpret_cast<void*>(&Hook_CreateFileA),
+                                    reinterpret_cast<void**>(&g_origCreateFileA));
+        }
 
         // Skip only the 3-second MindscapeLogo/disclaimer wait (0x442c89: push 0x0b9a -> push 1 ms).
         // Do NOT touch 0x42e141 (that controls the intro video's own narrative text).
@@ -1106,10 +1281,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
             }
         }
 
-        LogMsg("WHSHR Win11 Fix v1.0.0 loaded: mon=%dx%d vp=(%d,%d,%d,%d) skipSplash=%d hooks[cds=%d/%d cw=%d swl=%d swp=%d mw=%d sw=%d gsm=%d gcp=%d gdc=%d]",
-               g_monW, g_monH, g_vpX, g_vpY, g_vpW, g_vpH, skipSplash,
+        LogMsg("WHSHR Win11 Fix v1.0.0 loaded: mon=%dx%d vp=(%d,%d,%d,%d) skipSplash=%d boostUnits=%d hooks[cds=%d/%d cw=%d swl=%d swp=%d mw=%d sw=%d gsm=%d gcp=%d gdc=%d cf=%d]",
+               g_monW, g_monH, g_vpX, g_vpY, g_vpW, g_vpH, skipSplash, g_cfg.boostPlayerUnits ? 1 : 0,
                cdsInline ? 1 : 0, cdsIat ? 1 : 0, cwIat ? 1 : 0, swlIat ? 1 : 0, swpIat ? 1 : 0,
-               mwIat ? 1 : 0, swIat ? 1 : 0, gsmIat ? 1 : 0, gcpIat ? 1 : 0, gdcIat ? 1 : 0);
+               mwIat ? 1 : 0, swIat ? 1 : 0, gsmIat ? 1 : 0, gcpIat ? 1 : 0, gdcIat ? 1 : 0, cfIat ? 1 : 0);
     } else if (reason == DLL_PROCESS_DETACH) {
         // Do NOT call DestroyWindow / FreeLibrary inside DLL_PROCESS_DETACH (loader lock crash).
     }
