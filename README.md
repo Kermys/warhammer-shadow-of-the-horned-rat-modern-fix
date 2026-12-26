@@ -16,6 +16,7 @@ A lightweight, drop-in 32-bit `dsound.dll` proxy that modernizes **Warhammer: Sh
 | **High-DPI Font Overflow Fix** | Hooks `GetDeviceCaps(LOGPIXELSX/Y)` to return `96 DPI`, preventing Windows 125%–200% DPI scaling from clipping or overflowing legacy GDI menu text. |
 | **Borderless Alt-Tab Lock** | Intercepts `WM_ACTIVATE(WA_INACTIVE)`, `WM_STYLECHANGING`, and `SetWindowLongA` so the game never restores a classic title bar / window border or shrinks when you Alt-Tab out. |
 | **Background Audio (Music & Battle SFX)** | Blocks `WM_ACTIVATEAPP(FALSE)` from triggering `MIDI_PauseTune` / battle pause, adds `DSBCAPS_GLOBALFOCUS` to all secondary DirectSound buffers, and downgrades `DSSCL_EXCLUSIVE` to `DSSCL_PRIORITY` so music and battle audio continue seamlessly in the background. |
+| **100% Portable Folder / NAS Support** | Automatically enables Windows High-DPI awareness in-process (`SetProcessDpiAwarenessContext` — no Registry `AppCompatFlags` needed!) and sets the working directory to the game folder (`.\warhammer.ini` & `SAVE\`), so the entire game folder can be moved to a NAS, USB drive, or another PC and launched directly via `WHSHR.exe`. |
 | **Clean Startup (Skip Disclaimer)** | Hides the unskippable startup legal disclaimer bitmap during engine initialization and trims its artificial 3-second wait to 1 ms while keeping the full intro video and narrative text intact. |
 | **Optional Player Unit Boost (Off by Default)** | When enabled via `[Cheats] BoostPlayerUnits=1` in `whshr_fix.ini`, boosts all `PLAYER_SCRIPT` regiments on-the-fly (`WS=8, BS=8, S=7, T=9, W=9, A=3, Ld=10`) while preserving `M`, `I`, `s_mount`, and `s_armr` (so unit movement is never broken) — without modifying any `.MRC` files on disk. |
 | **Clean Shutdown** | Avoids loader-lock and re-entrant window teardown crashes when exiting the game. |
@@ -29,9 +30,7 @@ A lightweight, drop-in 32-bit `dsound.dll` proxy that modernizes **Warhammer: Sh
    ```text
    <SteamLibrary>\steamapps\common\Warhammer Shadow of the Horned Rat\dsound.dll
    ```
-3. **Recommended for 4K / High-DPI displays (125%–200% Windows scaling):**
-   - Right-click `WHSHR.exe` → **Properties** → **Compatibility** → **Change high DPI settings** → enable **Override high DPI scaling behavior** → select **Application**.
-4. Launch the game normally.
+3. Launch `WHSHR.exe` directly (or via Steam). No manual Windows High-DPI compatibility flags or Registry entries are required — `PortableMode=1` handles High-DPI awareness and working-directory resolution automatically, even when running from a NAS share or copied folder.
 
 To uninstall, simply delete `dsound.dll` (and `whshr_fix.ini` / `whshr_fix.log` if present) from the game folder.
 
@@ -50,6 +49,7 @@ Configuration is **optional** — if `whshr_fix.ini` is not present, all fixes r
 | `[Window]` | `BlockAltTabBorder` | `1` | `1` = prevent `WHSHR.exe` from restoring window borders or shrinking on Alt-Tab. |
 | `[Audio]` | `BackgroundAudio` | `1` | `1` = keep MIDI music and DirectSound SFX playing while Alt-Tabbed out. |
 | `[Startup]` | `SkipDisclaimer` | `1` | `1` = hide the unskippable startup disclaimer bitmap & trim its 3-second wait (intro video and text stay intact). |
+| `[Startup]` | `PortableMode` | `1` | `1` = auto-enable High-DPI awareness (no Registry flags needed) and set working directory to the game folder so it runs directly from a NAS or any moved folder. |
 | `[Cheats]` | `BoostPlayerUnits` | `0` | `0` = vanilla balance (default); `1` = boost all `PLAYER_SCRIPT` units in memory when `.MRC` files load (`WS=8, BS=8, S=7, T=9, W=9, A=3, Ld=10`; leaves `M`, `I`, `s_mount`, `s_armr` and disk files untouched). |
 | `[Debug]` | `EnableLog` | `0` | `1` = write `whshr_fix.log` next to `dsound.dll` for troubleshooting. |
 
@@ -70,6 +70,7 @@ BackgroundAudio=1
 
 [Startup]
 SkipDisclaimer=1
+PortableMode=1
 
 [Cheats]
 BoostPlayerUnits=0

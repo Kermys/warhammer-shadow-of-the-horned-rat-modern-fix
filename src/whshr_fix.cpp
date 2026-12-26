@@ -57,6 +57,7 @@ struct FixConfig {
     bool blockAltTabBorder = true;
     bool backgroundAudio   = true;
     bool skipDisclaimer    = true;
+    bool portableMode      = true;
     bool boostPlayerUnits  = false;
     bool enableLog         = false;
 };
@@ -86,6 +87,7 @@ static void LoadConfig() {
     g_cfg.blockAltTabBorder = GetPrivateProfileIntA("Window",  "BlockAltTabBorder", 1, iniPath) != 0;
     g_cfg.backgroundAudio   = GetPrivateProfileIntA("Audio",   "BackgroundAudio",   1, iniPath) != 0;
     g_cfg.skipDisclaimer    = GetPrivateProfileIntA("Startup", "SkipDisclaimer",    1, iniPath) != 0;
+    g_cfg.portableMode      = GetPrivateProfileIntA("Startup", "PortableMode",      1, iniPath) != 0;
     g_cfg.boostPlayerUnits  = GetPrivateProfileIntA("Cheats",  "BoostPlayerUnits",  0, iniPath) != 0;
     g_cfg.enableLog         = GetPrivateProfileIntA("Debug",   "EnableLog",         0, iniPath) != 0;
     if (!g_cfg.skipDisclaimer) {
@@ -157,6 +159,16 @@ static inline int MapYToVirt(int sy) {
     if (vy < 0) vy = 0;
     if (vy >= g_virtH) vy = g_virtH - 1;
     return vy;
+}
+
+static inline int MapXToScreen(int vx) {
+    if (g_virtW <= 0) return vx;
+    return g_vpX + (vx * g_vpW) / g_virtW;
+}
+
+static inline int MapYToScreen(int vy) {
+    if (g_virtH <= 0) return vy;
+    return g_vpY + (vy * g_vpH) / g_virtH;
 }
 
 static bool IsChildOrSelf(HWND root, HWND hwnd) {
@@ -279,6 +291,9 @@ using ChangeDisplaySettingsAFn = LONG(WINAPI*)(DEVMODEA*, DWORD);
 using SetWindowPosFn           = BOOL(WINAPI*)(HWND, HWND, int, int, int, int, UINT);
 using SetWindowLongAFn         = LONG(WINAPI*)(HWND, int, LONG);
 using GetCursorPosFn           = BOOL(WINAPI*)(LPPOINT);
+using SetCursorPosFn           = BOOL(WINAPI*)(int, int);
+using GetMessagePosFn          = DWORD(WINAPI*)();
+using WindowFromPointFn        = HWND(WINAPI*)(POINT);
 using CreateWindowExAFn        = HWND(WINAPI*)(DWORD, LPCSTR, LPCSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
 using MoveWindowFn             = BOOL(WINAPI*)(HWND, int, int, int, int, BOOL);
 using ShowWindowFn             = BOOL(WINAPI*)(HWND, int);
@@ -290,6 +305,9 @@ static ChangeDisplaySettingsAFn g_origCDS             = nullptr;
 static SetWindowPosFn           g_origSetWindowPos    = nullptr;
 static SetWindowLongAFn         g_origSetWindowLongA  = nullptr;
 static GetCursorPosFn           g_origGetCursorPos    = nullptr;
+static SetCursorPosFn           g_origSetCursorPos    = nullptr;
+static GetMessagePosFn          g_origGetMessagePos   = nullptr;
+static WindowFromPointFn        g_origWindowFromPoint = nullptr;
 static CreateWindowExAFn        g_origCreateWindowExA = nullptr;
 static MoveWindowFn             g_origMoveWindow      = nullptr;
 static ShowWindowFn             g_origShowWindow      = nullptr;
@@ -356,7 +374,11 @@ static LRESULT CALLBACK Hook_GetMsgProc(int code, WPARAM wParam, LPARAM lParam) 
         if (msg && msg->hwnd && msg->hwnd != g_presenterHwnd && IsChildOrSelf(g_gameHwnd, msg->hwnd)) {
             if (msg->message >= WM_MOUSEMOVE && msg->message <= WM_MBUTTONDBLCLK) {
                 if (!IsModalDialogActive()) {
-                    POINT pt{ MapXToVirt(msg->pt.x), MapYToVirt(msg->pt.y) };
+                    int vx = MapXToVirt(msg->pt.x);
+                    int vy = MapYToVirt(msg->pt.y);
+                    msg->pt.x = vx;
+                    msg->pt.y = vy;
+                    POINT pt{ vx, vy };
                     if (msg->hwnd != g_gameHwnd) {
                         MapWindowPoints(g_gameHwnd, msg->hwnd, &pt, 1);
                     }
@@ -373,6 +395,67 @@ static LRESULT CALLBACK Hook_GetMsgProc(int code, WPARAM wParam, LPARAM lParam) 
 // ============================================================================
 
 constexpr UINT_PTR kPresentTimerId = 0x5748; // 'WH'
+constexpr UINT     kMsgForwardMouse = WM_APP + 0x42; // Outside 0x200..0x209 so rtfix.dll PeekMessageA never eats clicks!
+
+struct PendingMouseEvent {
+    HWND   target;
+    UINT   msg;
+    WPARAM wParam;
+    LPARAM lParam;
+};
+
+static PendingMouseEvent g_mouseQueue[64]{};
+static uint32_t          g_mouseHead = 0;
+static uint32_t          g_mouseTail = 0;
+
+static void EnqueueMouseClick(HWND presenter, HWND target, UINT msg, WPARAM wParam, LPARAM lParam) {
+    uint32_t next = (g_mouseTail + 1) & 63u;
+    if (next == g_mouseHead) {
+        g_mouseHead = (g_mouseHead + 1) & 63u; // drop oldest if full
+    }
+    g_mouseQueue[g_mouseTail] = PendingMouseEvent{ target, msg, wParam, lParam };
+    g_mouseTail = next;
+    PostMessageA(presenter, kMsgForwardMouse, 0, 0);
+}
+
+static void FlushMouseQueue() {
+    while (g_mouseHead != g_mouseTail) {
+        PendingMouseEvent ev = g_mouseQueue[g_mouseHead];
+        g_mouseHead = (g_mouseHead + 1) & 63u;
+        if (ev.target && IsWindow(ev.target)) {
+            SendMessageA(ev.target, ev.msg, ev.wParam, ev.lParam);
+        }
+    }
+}
+
+static void EnableProcessDpiAwareness() {
+    // Eliminates the need for ~ HIGHDPIAWARE in Windows Registry (makes the folder 100% portable, e.g. from a NAS).
+    HMODULE hUser32 = GetModuleHandleA("user32.dll");
+    if (!hUser32) return;
+    using SetDpiCtxFn = BOOL(WINAPI*)(HANDLE);
+    auto pSetDpiCtx = reinterpret_cast<SetDpiCtxFn>(GetProcAddress(hUser32, "SetProcessDpiAwarenessContext"));
+    if (pSetDpiCtx) {
+        // DPI_AWARENESS_CONTEXT_SYSTEM_AWARE = (HANDLE)-2
+        if (pSetDpiCtx(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-2)))) return;
+    }
+    using SetDpiAwareFn = BOOL(WINAPI*)();
+    auto pSetDpiAware = reinterpret_cast<SetDpiAwareFn>(GetProcAddress(hUser32, "SetProcessDPIAware"));
+    if (pSetDpiAware) pSetDpiAware();
+}
+
+static void SetupPortableEnvironment() {
+    if (!g_cfg.portableMode) return;
+    char gameDir[MAX_PATH]{};
+    if (GetModuleFileNameA(g_hSelfModule, gameDir, MAX_PATH) == 0) return;
+    char* slash = strrchr(gameDir, '\\');
+    if (slash) *slash = '\0';
+    // Ensure relative paths (like .\warhammer.ini in MINDM.DLL) always resolve to the game folder
+    // even when launched from a shortcut, UNC/NAS share, or another working directory.
+    SetCurrentDirectoryA(gameDir);
+    char saveDir[MAX_PATH]{};
+    snprintf(saveDir, sizeof(saveDir), "%s\\SAVE", gameDir);
+    CreateDirectoryA(saveDir, nullptr);
+}
 
 static void EnsureOffscreenBuffer() {
     if (g_memDC && g_memBmp) return;
@@ -413,10 +496,13 @@ static void FillPillarboxes(HDC hdc) {
 }
 
 static void PresentFrame(HDC targetDC, bool forcePaint) {
+    static bool s_inPresent = false;
+    if (s_inPresent) return;
     if (!g_gameHwnd || !IsWindow(g_gameHwnd) || !g_presenterHwnd || !IsWindow(g_presenterHwnd)) return;
     if (IsIconic(g_gameHwnd)) return;
+    s_inPresent = true;
     EnsureOffscreenBuffer();
-    if (!g_memDC || !g_memBmp || !g_memBits) return;
+    if (!g_memDC || !g_memBmp || !g_memBits) { s_inPresent = false; return; }
 
     if (!g_pastDisclaimer) {
         // Hide the unskippable Games Workshop disclaimer bitmap shown during engine init;
@@ -429,6 +515,7 @@ static void PresentFrame(HDC targetDC, bool forcePaint) {
                 if (!targetDC) ReleaseDC(g_presenterHwnd, hdc);
             }
         }
+        s_inPresent = false;
         return;
     }
 
@@ -440,10 +527,11 @@ static void PresentFrame(HDC targetDC, bool forcePaint) {
         ok = BitBlt(g_memDC, 0, 0, g_virtW, g_virtH, gameDC, 0, 0, SRCCOPY);
         ReleaseDC(g_gameHwnd, gameDC);
     }
-    if (!ok) return;
+    if (!ok) { s_inPresent = false; return; }
 
     const size_t frameBytes = static_cast<size_t>(g_virtW) * g_virtH * 4;
     if (!forcePaint && g_hasPrevFrame && g_prevBits && memcmp(g_memBits, g_prevBits, frameBytes) == 0) {
+        s_inPresent = false;
         return; // Identical frame: skip blit completely (0% flicker on static screens)
     }
     if (g_prevBits) {
@@ -452,7 +540,7 @@ static void PresentFrame(HDC targetDC, bool forcePaint) {
     }
 
     HDC hdc = targetDC ? targetDC : GetDC(g_presenterHwnd);
-    if (!hdc) return;
+    if (!hdc) { s_inPresent = false; return; }
 
     if (forcePaint) {
         FillPillarboxes(hdc);
@@ -469,6 +557,7 @@ static void PresentFrame(HDC targetDC, bool forcePaint) {
     if (!targetDC) {
         ReleaseDC(g_presenterHwnd, hdc);
     }
+    s_inPresent = false;
 }
 
 static void UpdateThumbnailProps() {
@@ -517,7 +606,25 @@ static LRESULT CALLBACK PresenterWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         }
         break;
     }
-    case WM_MOUSEMOVE:
+    case kMsgForwardMouse: {
+        FlushMouseQueue();
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        if (g_gameHwnd && IsWindow(g_gameHwnd)) {
+            int sx = static_cast<int16_t>(LOWORD(lParam));
+            int sy = static_cast<int16_t>(HIWORD(lParam));
+            int vx = MapXToVirt(sx);
+            int vy = MapYToVirt(sy);
+            POINT childPt{};
+            HWND target = FindTargetChild(vx, vy, &childPt);
+            if (target) {
+                return SendMessageA(target, msg, wParam,
+                    MAKELPARAM(static_cast<int16_t>(childPt.x), static_cast<int16_t>(childPt.y)));
+            }
+        }
+        return 0;
+    }
     case WM_LBUTTONDOWN:
     case WM_LBUTTONUP:
     case WM_LBUTTONDBLCLK:
@@ -538,7 +645,9 @@ static LRESULT CALLBACK PresenterWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             POINT childPt{};
             HWND target = FindTargetChild(vx, vy, &childPt);
             if (target) {
-                return SendMessageA(target, msg, wParam,
+                // Queue via WM_APP+0x42 (outside 0x200..0x209 so rtfix.dll's PeekMessageA flush
+                // never eats clicks, while still avoiding synchronous re-entrancy crashes!).
+                EnqueueMouseClick(hwnd, target, msg, wParam,
                     MAKELPARAM(static_cast<int16_t>(childPt.x), static_cast<int16_t>(childPt.y)));
             }
         }
@@ -553,7 +662,7 @@ static LRESULT CALLBACK PresenterWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             POINT childPt{};
             HWND target = FindTargetChild(vx, vy, &childPt);
             if (target) {
-                return SendMessageA(target, msg, wParam,
+                PostMessageA(target, msg, wParam,
                     MAKELPARAM(static_cast<int16_t>(vx), static_cast<int16_t>(vy)));
             }
         }
@@ -1047,6 +1156,40 @@ static BOOL WINAPI Hook_GetCursorPos(LPPOINT lpPoint) {
     return ok;
 }
 
+static BOOL WINAPI Hook_SetCursorPos(int X, int Y) {
+    if (g_gameHwnd && g_presenterHwnd && IsWindowVisible(g_presenterHwnd) && !IsModalDialogActive()) {
+        X = MapXToScreen(X);
+        Y = MapYToScreen(Y);
+    }
+    SetCursorPosFn fn = g_origSetCursorPos ? g_origSetCursorPos : SetCursorPos;
+    return fn(X, Y);
+}
+
+static DWORD WINAPI Hook_GetMessagePos() {
+    GetMessagePosFn fn = g_origGetMessagePos ? g_origGetMessagePos : GetMessagePos;
+    DWORD pos = fn();
+    if (g_gameHwnd && g_presenterHwnd && IsWindowVisible(g_presenterHwnd) && !IsModalDialogActive()) {
+        int sx = static_cast<int16_t>(LOWORD(pos));
+        int sy = static_cast<int16_t>(HIWORD(pos));
+        int vx = MapXToVirt(sx);
+        int vy = MapYToVirt(sy);
+        return static_cast<DWORD>(MAKELPARAM(static_cast<int16_t>(vx), static_cast<int16_t>(vy)));
+    }
+    return pos;
+}
+
+static HWND WINAPI Hook_WindowFromPoint(POINT pt) {
+    if (g_gameHwnd && g_presenterHwnd && IsWindowVisible(g_presenterHwnd) && !IsModalDialogActive()) {
+        if (pt.x >= 0 && pt.x < g_virtW && pt.y >= 0 && pt.y < g_virtH) {
+            POINT childPt{};
+            HWND target = FindTargetChild(pt.x, pt.y, &childPt);
+            if (target) return target;
+        }
+    }
+    WindowFromPointFn fn = g_origWindowFromPoint ? g_origWindowFromPoint : WindowFromPoint;
+    return fn(pt);
+}
+
 // ============================================================================
 // DirectSound Background Audio Hook (DSBCAPS_GLOBALFOCUS + DSSCL_PRIORITY)
 // ============================================================================
@@ -1206,6 +1349,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
         g_hSelfModule = hModule;
         DisableThreadLibraryCalls(hModule);
         LoadConfig();
+        if (g_cfg.borderlessUpscale || g_cfg.portableMode) {
+            EnableProcessDpiAwareness();
+        }
+        SetupPortableEnvironment();
         LoadRealDSound();
         UpdateViewport();
 
@@ -1240,12 +1387,41 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
         bool swIat  = g_cfg.borderlessUpscale ? PatchModuleIAT(hExe, "USER32.dll", "ShowWindow",
                                      reinterpret_cast<void*>(&Hook_ShowWindow),
                                      reinterpret_cast<void**>(&g_origShowWindow)) : false;
-        bool gsmIat = g_cfg.borderlessUpscale ? PatchModuleIAT(hExe, "USER32.dll", "GetSystemMetrics",
-                                     reinterpret_cast<void*>(&Hook_GetSystemMetrics),
-                                     reinterpret_cast<void**>(&g_origGetSystemMetrics)) : false;
-        bool gcpIat = g_cfg.borderlessUpscale ? PatchModuleIAT(hExe, "USER32.dll", "GetCursorPos",
-                                     reinterpret_cast<void*>(&Hook_GetCursorPos),
-                                     reinterpret_cast<void**>(&g_origGetCursorPos)) : false;
+        bool gsmIat = false;
+        bool gcpIat = false;
+        bool scpIat = false;
+        bool gmpIat = false;
+        bool wfpIat = false;
+        if (g_cfg.borderlessUpscale) {
+            // Patch cursor & screen-metrics IATs across WHSHR.exe AND all game DLLs
+            // (especially GAMEF.DLL which handles the 3D battle viewport & edge scrolling!)
+            HMODULE gameMods[] = {
+                hExe,
+                GetModuleHandleA("GAMEF.DLL"),
+                GetModuleHandleA("MINDM.DLL"),
+                GetModuleHandleA("SMACKW32.DLL"),
+                GetModuleHandleA("RLDDF.DLL"),
+                GetModuleHandleA("RLDDI.DLL"),
+            };
+            for (HMODULE m : gameMods) {
+                if (!m) continue;
+                gsmIat |= PatchModuleIAT(m, "USER32.dll", "GetSystemMetrics",
+                                         reinterpret_cast<void*>(&Hook_GetSystemMetrics),
+                                         reinterpret_cast<void**>(&g_origGetSystemMetrics));
+                gcpIat |= PatchModuleIAT(m, "USER32.dll", "GetCursorPos",
+                                         reinterpret_cast<void*>(&Hook_GetCursorPos),
+                                         reinterpret_cast<void**>(&g_origGetCursorPos));
+                scpIat |= PatchModuleIAT(m, "USER32.dll", "SetCursorPos",
+                                         reinterpret_cast<void*>(&Hook_SetCursorPos),
+                                         reinterpret_cast<void**>(&g_origSetCursorPos));
+                gmpIat |= PatchModuleIAT(m, "USER32.dll", "GetMessagePos",
+                                         reinterpret_cast<void*>(&Hook_GetMessagePos),
+                                         reinterpret_cast<void**>(&g_origGetMessagePos));
+                wfpIat |= PatchModuleIAT(m, "USER32.dll", "WindowFromPoint",
+                                         reinterpret_cast<void*>(&Hook_WindowFromPoint),
+                                         reinterpret_cast<void**>(&g_origWindowFromPoint));
+            }
+        }
         bool gdcIat = g_cfg.fixHighDpiFonts ? PatchModuleIAT(hExe, "RTFIX.dll", "GetDeviceCaps",
                                      reinterpret_cast<void*>(&Hook_GetDeviceCaps),
                                      reinterpret_cast<void**>(&g_origGetDeviceCaps)) : false;
@@ -1281,10 +1457,11 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
             }
         }
 
-        LogMsg("WHSHR Win11 Fix v1.0.0 loaded: mon=%dx%d vp=(%d,%d,%d,%d) skipSplash=%d boostUnits=%d hooks[cds=%d/%d cw=%d swl=%d swp=%d mw=%d sw=%d gsm=%d gcp=%d gdc=%d cf=%d]",
-               g_monW, g_monH, g_vpX, g_vpY, g_vpW, g_vpH, skipSplash, g_cfg.boostPlayerUnits ? 1 : 0,
+        LogMsg("WHSHR Win11 Fix v1.0.2 loaded: mon=%dx%d vp=(%d,%d,%d,%d) portable=%d skipSplash=%d boostUnits=%d hooks[cds=%d/%d cw=%d swl=%d swp=%d mw=%d sw=%d gsm=%d gcp=%d scp=%d gmp=%d wfp=%d gdc=%d cf=%d]",
+               g_monW, g_monH, g_vpX, g_vpY, g_vpW, g_vpH, g_cfg.portableMode ? 1 : 0, skipSplash, g_cfg.boostPlayerUnits ? 1 : 0,
                cdsInline ? 1 : 0, cdsIat ? 1 : 0, cwIat ? 1 : 0, swlIat ? 1 : 0, swpIat ? 1 : 0,
-               mwIat ? 1 : 0, swIat ? 1 : 0, gsmIat ? 1 : 0, gcpIat ? 1 : 0, gdcIat ? 1 : 0, cfIat ? 1 : 0);
+               mwIat ? 1 : 0, swIat ? 1 : 0, gsmIat ? 1 : 0, gcpIat ? 1 : 0, scpIat ? 1 : 0,
+               gmpIat ? 1 : 0, wfpIat ? 1 : 0, gdcIat ? 1 : 0, cfIat ? 1 : 0);
     } else if (reason == DLL_PROCESS_DETACH) {
         // Do NOT call DestroyWindow / FreeLibrary inside DLL_PROCESS_DETACH (loader lock crash).
     }
